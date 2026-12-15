@@ -169,21 +169,10 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
     assert(lifecycle == .live, 'proxy must be in "live" lifecycle state when detach() is called');
     lifecycle = .detached;
 
-    // if (_dependencies != null) {
-    //   for (final dependency in _dependencies!) {
-    //     dependency.removeDependent(this);
-    //   }
-
-    //   _dependencies = null;
-    // }
-
     _deactivateRecursively(this);
     _host!.inactiveWidgetProxies.add(this);
 
-    // _inheritedProxies = null;
-
     _parent = null;
-    // _parentBuildScope = null;
     _slot = null;
 
     visitChildren((c) => c._slot = null);
