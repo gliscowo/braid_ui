@@ -45,10 +45,10 @@ abstract interface class ProxyHost {
   void scheduleAnimationCallback(AnimationCallback callback);
   void schedulePostLayoutCallback(Callback callback);
   void registerTeleportKey(TeleportKey key, WidgetProxy proxy);
-  void unregisterTeleportKey(TeleportKey key, WidgetProxy proxy);
+  void unregisterTeleportKey(TeleportKey key);
   WidgetProxy? getProxyByTeleportKey(TeleportKey key);
-
-  Set<WidgetProxy> get inactiveWidgetProxies;
+  void addInactiveWidgetProxy(WidgetProxy proxy);
+  void removeInactiveWidgetProxy(WidgetProxy proxy);
 }
 
 class BuildScope {
@@ -145,8 +145,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
 
     _updateInheritance();
     
-    final Key? key = widget.key;
-    if (key is TeleportKey) {
+    if (_widget.key case TeleportKey key) {
       _host!.registerTeleportKey(key, this);
     }
   }
@@ -170,7 +169,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
     lifecycle = .detached;
 
     _deactivateRecursively(this);
-    _host!.inactiveWidgetProxies.add(this);
+    _host!.addInactiveWidgetProxy(this);
 
     _parent = null;
     _slot = null;
@@ -203,7 +202,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
   void activate() {
     lifecycle = .live;
 
-    final bool hadDependencies = _dependencies?.isNotEmpty ?? false;
+    final hadDependencies = _dependencies?.isNotEmpty ?? false;
     _dependencies?.clear();
 
     _updateInheritance();
@@ -239,9 +238,8 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
       }
     }
 
-    final Key? key = _widget.key;
-    if (key is TeleportKey) {
-      host!.unregisterTeleportKey(key, this);
+    if (_widget.key case TeleportKey key) {
+      host!.unregisterTeleportKey(key);
     }
 
     visitChildren(_unmountChild);
@@ -287,24 +285,23 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
         child.detach();
       }
 
-      return inflateWidget(newWidget, newSlot);
+      return _createOrRetakeProxy(newWidget, newSlot);
     }
   }
 
-  WidgetProxy inflateWidget(Widget newWidget, Object? newSlot) {
-    final Key? key = newWidget.key;
-    final WidgetProxy? inactiveChild = key is TeleportKey
+  WidgetProxy _createOrRetakeProxy(Widget newWidget, Object? newSlot) {
+    final key = newWidget.key;
+    final inactiveChild = key is TeleportKey
         ? _retakeInactiveProxy(key, newWidget)
         : null;
 
-    final WidgetProxy newChild = inactiveChild ?? newWidget.proxy();
-
     if (inactiveChild != null) {
       inactiveChild.reattach(this, newSlot);
-      final WidgetProxy? updatedChild = refreshChild(inactiveChild, newWidget, newSlot);
+      final updatedChild = refreshChild(inactiveChild, newWidget, newSlot);
 
       return updatedChild!;
     } else {
+      final newChild = newWidget.proxy();
       newChild.mount(this, newSlot);
 
       return newChild;
@@ -312,7 +309,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
   }
 
   WidgetProxy? _retakeInactiveProxy(TeleportKey key, Widget newWidget) {
-    final WidgetProxy? proxy = host!.getProxyByTeleportKey(key);
+    final proxy = host!.getProxyByTeleportKey(key);
     if (proxy == null) {
       return null;
     }
@@ -321,13 +318,13 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
       return null;
     }
 
-    final WidgetProxy? parent = proxy._parent;
+    final parent = proxy._parent;
     if (parent != null) {
       parent.forgetChild(proxy);
       proxy.detach();
     }
     
-    host!.inactiveWidgetProxies.remove(proxy);
+    host!.removeInactiveWidgetProxy(proxy);
     return proxy;
   }
 
@@ -460,7 +457,7 @@ abstract class InstanceWidgetProxy extends WidgetProxy {
   void mount(WidgetProxy parent, Object? slot) {
     super.mount(parent, slot);
 
-    _rebuildAncestors(parent);
+    _refreshAncestorsUntilNextInstanceProxy(parent);
 
     rebuild();
     _notifyAncestors();
@@ -477,7 +474,7 @@ abstract class InstanceWidgetProxy extends WidgetProxy {
     super.activate();
 
     if (_parent != null) {
-      _rebuildAncestors(_parent!);
+      _refreshAncestorsUntilNextInstanceProxy(_parent!);
     }
 
     _notifyAncestors();
@@ -502,7 +499,7 @@ abstract class InstanceWidgetProxy extends WidgetProxy {
     instance.widget = newWidget;
   }
 
-  void _rebuildAncestors(WidgetProxy parent) {
+  void _refreshAncestorsUntilNextInstanceProxy(WidgetProxy parent) {
     _ancestorsUntilNextInstanceProxy.clear();
 
     var ancestor = parent;

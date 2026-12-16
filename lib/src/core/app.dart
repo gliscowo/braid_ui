@@ -280,7 +280,7 @@ class AppState implements InstanceHost, ProxyHost {
   Queue<AnimationCallback> _animationCallbacks = DoubleLinkedQueue();
   Queue<Callback> _postLayoutCallbacks = DoubleLinkedQueue();
   final Map<TeleportKey, WidgetProxy> _teleportKeyRegistry = <TeleportKey, WidgetProxy>{};
-  final Set<WidgetProxy> _inactiveWidgetProxies = HashSet();
+  final List<WidgetProxy> _inactiveWidgetProxies = [];
   late _RootProxy _root;
 
   ({double x, double y}) _cursorPosition = const (x: 0, y: 0);
@@ -449,8 +449,8 @@ class AppState implements InstanceHost, ProxyHost {
       _inspector?.refresh();
     }
 
-    final List<WidgetProxy> proxies = _inactiveWidgetProxies.toList()..sort();
-    for (WidgetProxy proxy in proxies) {
+    final proxies = _inactiveWidgetProxies..sort();
+    for (final proxy in proxies) {
       if (proxy.lifecycle == .detached) {
         proxy.unmount();
       }
@@ -734,17 +734,18 @@ node [shape="box"];
   void registerTeleportKey(TeleportKey key, WidgetProxy proxy) => _teleportKeyRegistry[key] = proxy;
 
   @override
-  void unregisterTeleportKey(TeleportKey key, WidgetProxy proxy) {
-    if (_teleportKeyRegistry[key] == proxy) {
-      _teleportKeyRegistry.remove(key);
-    }
+  void unregisterTeleportKey(TeleportKey key) {
+    _teleportKeyRegistry.remove(key);
   }
   
   @override
   WidgetProxy? getProxyByTeleportKey(TeleportKey key) => _teleportKeyRegistry[key];
 
   @override
-  Set<WidgetProxy> get inactiveWidgetProxies => _inactiveWidgetProxies;
+  void addInactiveWidgetProxy(WidgetProxy proxy) => _inactiveWidgetProxies.add(proxy);
+
+  @override
+  void removeInactiveWidgetProxy(WidgetProxy proxy) => _inactiveWidgetProxies.remove(proxy);
 
   // ---
 
