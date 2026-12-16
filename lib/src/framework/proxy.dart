@@ -45,7 +45,7 @@ abstract interface class ProxyHost {
   void scheduleAnimationCallback(AnimationCallback callback);
   void schedulePostLayoutCallback(Callback callback);
   void registerTeleportKey(TeleportKey key, WidgetProxy proxy);
-  void unregisterTeleportKey(TeleportKey key);
+  void unregisterTeleportKey(TeleportKey key, WidgetProxy proxy);
   WidgetProxy? getProxyByTeleportKey(TeleportKey key);
   void addInactiveWidgetProxy(WidgetProxy proxy);
   void removeInactiveWidgetProxy(WidgetProxy proxy);
@@ -239,7 +239,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
     }
 
     if (_widget.key case TeleportKey key) {
-      host!.unregisterTeleportKey(key);
+      host!.unregisterTeleportKey(key, this);
     }
 
     visitChildren(_unmountChild);

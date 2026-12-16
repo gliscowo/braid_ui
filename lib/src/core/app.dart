@@ -734,7 +734,8 @@ node [shape="box"];
   void registerTeleportKey(TeleportKey key, WidgetProxy proxy) => _teleportKeyRegistry[key] = proxy;
 
   @override
-  void unregisterTeleportKey(TeleportKey key) {
+  void unregisterTeleportKey(TeleportKey key, WidgetProxy proxy) {
+    assert(_teleportKeyRegistry[key] == proxy);
     _teleportKeyRegistry.remove(key);
   }
   
