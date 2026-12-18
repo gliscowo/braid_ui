@@ -44,6 +44,11 @@ typedef AnimationCallback = void Function(Duration delta);
 abstract interface class ProxyHost {
   void scheduleAnimationCallback(AnimationCallback callback);
   void schedulePostLayoutCallback(Callback callback);
+  void registerTeleportKey(TeleportKey key, WidgetProxy proxy);
+  void unregisterTeleportKey(TeleportKey key, WidgetProxy proxy);
+  WidgetProxy? getProxyByTeleportKey(TeleportKey key);
+  void addInactiveWidgetProxy(WidgetProxy proxy);
+  void removeInactiveWidgetProxy(WidgetProxy proxy);
 }
 
 class BuildScope {
@@ -132,13 +137,17 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
     assert(lifecycle == .initial, 'proxy must be in "initial" lifecycle state when mount() is called');
     lifecycle = .live;
 
-    _inheritedProxies = parent._inheritedProxies;
-
     _parent = parent;
     _parentBuildScope = parent.buildScope;
     depth = parent.depth + 1;
     _slot = slot;
     _host = parent._host;
+
+    _updateInheritance();
+    
+    if (_widget.key case TeleportKey key) {
+      _host!.registerTeleportKey(key, this);
+    }
   }
 
   void reattach(WidgetProxy newParent, Object? newSlot) {
@@ -148,28 +157,66 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
     assert(lifecycle == .detached, 'proxy must be in "detached" lifecycle state when reattach() is called');
     lifecycle = .live;
 
-    _inheritedProxies = newParent._inheritedProxies;
-
     _parent = newParent;
     _parentBuildScope = newParent.buildScope;
-    depth = newParent.depth + 1;
     _slot = newSlot;
+
+    _activateRecursively(this);
   }
 
-  static void _detachChild(WidgetProxy child) => child.detach();
   void detach() {
     assert(lifecycle == .live, 'proxy must be in "live" lifecycle state when detach() is called');
     lifecycle = .detached;
 
+    _deactivateRecursively(this);
+    _host!.addInactiveWidgetProxy(this);
+
+    _parent = null;
+    _slot = null;
+
+    visitChildren((c) => c._slot = null);
+  }
+
+  static void _deactivateRecursively(WidgetProxy proxy) {
+    proxy.deactivate();
+    proxy.visitChildren(_deactivateRecursively);
+  }
+
+  @mustCallSuper
+  void deactivate() {
     if (_dependencies != null) {
       for (final dependency in _dependencies!) {
         dependency.removeDependent(this);
       }
-
-      _dependencies = null;
     }
+    _inheritedProxies = null;
+    lifecycle = .detached;
+  }
 
-    visitChildren(_detachChild);
+  static void _activateRecursively(WidgetProxy proxy) {
+    proxy.activate();
+    proxy.visitChildren(_activateRecursively);
+  }
+
+  @mustCallSuper
+  void activate() {
+    lifecycle = .live;
+
+    final hadDependencies = _dependencies?.isNotEmpty ?? false;
+    _dependencies?.clear();
+
+    _updateInheritance();
+
+    if (hadDependencies) {
+      notifyDependenciesChanged();
+    }
+    
+    depth = parent?.depth ?? -1 + 1;
+  }
+
+  @mustCallSuper
+  void _updateInheritance() {
+    _inheritedProxies = _parent?._inheritedProxies;
   }
 
   @mustCallSuper
@@ -191,7 +238,14 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
       }
     }
 
+    if (_widget.key case TeleportKey key) {
+      host!.unregisterTeleportKey(key, this);
+    }
+
     visitChildren(_unmountChild);
+  }
+
+  void forgetChild(WidgetProxy child) {
   }
 
   bool needsRebuild = true;
@@ -212,7 +266,7 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
 
   WidgetProxy? refreshChild(WidgetProxy? child, Widget? newWidget, Object? newSlot) {
     if (newWidget == null) {
-      if (child != null) child.unmount();
+      if (child != null) child.detach();
       return null;
     }
 
@@ -228,11 +282,50 @@ sealed class WidgetProxy with NodeWithDepth implements BuildContext, Comparable<
       return child;
     } else {
       if (child != null) {
-        child.unmount();
+        child.detach();
       }
 
-      return newWidget.proxy()..mount(this, newSlot);
+      return _createOrRetakeProxy(newWidget, newSlot);
     }
+  }
+
+  WidgetProxy _createOrRetakeProxy(Widget newWidget, Object? newSlot) {
+    final key = newWidget.key;
+    final inactiveChild = key is TeleportKey
+        ? _retakeInactiveProxy(key, newWidget)
+        : null;
+
+    if (inactiveChild != null) {
+      inactiveChild.reattach(this, newSlot);
+      final updatedChild = refreshChild(inactiveChild, newWidget, newSlot);
+
+      return updatedChild!;
+    } else {
+      final newChild = newWidget.proxy();
+      newChild.mount(this, newSlot);
+
+      return newChild;
+    }
+  }
+
+  WidgetProxy? _retakeInactiveProxy(TeleportKey key, Widget newWidget) {
+    final proxy = host!.getProxyByTeleportKey(key);
+    if (proxy == null) {
+      return null;
+    }
+
+    if (!Widget.canUpdate(proxy.widget, newWidget)) {
+      return null;
+    }
+
+    final parent = proxy._parent;
+    if (parent != null) {
+      parent.forgetChild(proxy);
+      proxy.detach();
+    }
+    
+    host!.removeInactiveWidgetProxy(proxy);
+    return proxy;
   }
 
   /// Update the configuration of this proxy, called by the framework when
@@ -311,6 +404,13 @@ mixin SingleChildWidgetProxy on WidgetProxy {
       visitor(child!);
     }
   }
+
+  @override
+  void forgetChild(WidgetProxy child) {
+    if (this.child == child) {
+      this.child = null;
+    }
+  } 
 }
 
 /// The opposite of an [InstanceWidgetProxy] - that is, a composed
@@ -357,15 +457,26 @@ abstract class InstanceWidgetProxy extends WidgetProxy {
   void mount(WidgetProxy parent, Object? slot) {
     super.mount(parent, slot);
 
-    var ancestor = parent;
-    while (ancestor is! InstanceWidgetProxy) {
-      _ancestorsUntilNextInstanceProxy.add(ancestor);
-      ancestor = ancestor._parent!;
-    }
-
-    _ancestorsUntilNextInstanceProxy.add(ancestor);
+    _refreshAncestorsUntilNextInstanceProxy(parent);
 
     rebuild();
+    _notifyAncestors();
+  }
+
+  @override
+  void reattach(WidgetProxy newParent, Object? newSlot) {
+    super.reattach(newParent, newSlot);
+    rebuild();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+
+    if (_parent != null) {
+      _refreshAncestorsUntilNextInstanceProxy(_parent!);
+    }
+
     _notifyAncestors();
   }
 
@@ -386,6 +497,18 @@ abstract class InstanceWidgetProxy extends WidgetProxy {
   void updateWidget(InstanceWidget newWidget) {
     super.updateWidget(newWidget);
     instance.widget = newWidget;
+  }
+
+  void _refreshAncestorsUntilNextInstanceProxy(WidgetProxy parent) {
+    _ancestorsUntilNextInstanceProxy.clear();
+
+    var ancestor = parent;
+    while (ancestor is! InstanceWidgetProxy) {
+      _ancestorsUntilNextInstanceProxy.add(ancestor);
+      ancestor = ancestor._parent!;
+    }
+
+    _ancestorsUntilNextInstanceProxy.add(ancestor);
   }
 
   void _notifyAncestors() {
@@ -425,10 +548,20 @@ class InheritedProxy extends ComposedProxy {
   @override
   void mount(WidgetProxy parent, Object? slot) {
     super.mount(parent, slot);
+    rebuild();
+  }
+
+  @override
+  void reattach(WidgetProxy newParent, Object? newSlot) {
+    super.reattach(newParent, newSlot);
+    rebuild();
+  }
+
+  @override
+  void _updateInheritance() {
+    super._updateInheritance();
     _inheritedProxies = (_inheritedProxies != null ? Map.of(_inheritedProxies!) : HashMap())
       ..[widget.runtimeType] = this;
-
-    rebuild();
   }
 
   @override
@@ -459,6 +592,12 @@ class StatelessProxy extends ComposedProxy {
   @override
   void mount(WidgetProxy parent, Object? slot) {
     super.mount(parent, slot);
+    rebuild();
+  }
+
+  @override
+  void reattach(WidgetProxy newParent, Object? newSlot) {
+    super.reattach(newParent, newSlot);
     rebuild();
   }
 
@@ -495,9 +634,27 @@ class StatefulProxy extends ComposedProxy {
   }
 
   @override
+  void reattach(WidgetProxy newParent, Object? newSlot) {
+    super.reattach(newParent, newSlot);
+    rebuild();
+  }
+
+  @override
   void unmount() {
     super.unmount();
     _state.dispose();
+  }
+
+  @override
+  void deactivate() {
+    _state.deactivate();
+    super.deactivate();
+  }
+
+  @override
+  void activate() {
+    super.activate();
+    _state.activate();
   }
 
   @override
@@ -538,6 +695,8 @@ abstract class WidgetState<T extends StatefulWidget> {
   void didUpdateWidget(T oldWidget) {}
   void didChangeDependencies() {}
   void dispose() {}
+  void deactivate() {}
+  void activate() {}
 
   StatefulProxy? _owner;
 
@@ -614,8 +773,14 @@ class OptionalChildInstanceWidgetProxy extends InstanceWidgetProxy with SingleCh
 }
 
 class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
-  List<WidgetProxy> children = [];
+  Iterable<WidgetProxy> get children =>
+    _children.where((WidgetProxy child) => !_forgottenChildren.contains(child));
+
+  List<WidgetProxy> _children = [];
   List<WidgetInstance?> childInstances = [];
+  // We keep a set of forgotten children to avoid O(n^2) work walking _children
+  // repeatedly to remove children.
+  final Set<WidgetProxy> _forgottenChildren = HashSet<WidgetProxy>();
 
   MultiChildInstanceWidgetProxy(super.widget);
 
@@ -639,12 +804,16 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
   void doRebuild() {
     super.doRebuild();
 
+    WidgetProxy? replaceWithNullIfForgotten(WidgetProxy child) {
+      return _forgottenChildren.contains(child) ? null : child;
+    }
+
     final newWidgets = (widget as MultiChildInstanceWidget).children;
 
     var newChildrenTop = 0;
     var oldChildrenTop = 0;
     var newChildrenBottom = newWidgets.length - 1;
-    var oldChildrenBottom = children.length - 1;
+    var oldChildrenBottom = _children.length - 1;
 
     final newChildren = List<WidgetProxy?>.filled(newWidgets.length, null);
 
@@ -662,10 +831,10 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
 
     // sync from the top
     while ((oldChildrenTop <= oldChildrenBottom) && (newChildrenTop <= newChildrenBottom)) {
-      final oldChild = children[oldChildrenTop];
+      final oldChild = replaceWithNullIfForgotten(_children[oldChildrenTop]);
       final newWidget = newWidgets[newChildrenTop];
 
-      if (!Widget.canUpdate(oldChild.widget, newWidget)) {
+      if (oldChild == null || !Widget.canUpdate(oldChild.widget, newWidget)) {
         break;
       }
 
@@ -678,10 +847,10 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
 
     // scan from the bottom
     while ((oldChildrenTop <= oldChildrenBottom) && (newChildrenTop <= newChildrenBottom)) {
-      final oldChild = children[oldChildrenTop];
+      final oldChild = replaceWithNullIfForgotten(_children[oldChildrenTop]);
       final newWidget = newWidgets[newChildrenTop];
 
-      if (!Widget.canUpdate(oldChild.widget, newWidget)) {
+      if (oldChild == null || !Widget.canUpdate(oldChild.widget, newWidget)) {
         break;
       }
 
@@ -697,13 +866,15 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
     if (hasOldChildren) {
       keyedOldChildren = HashMap();
       while (oldChildrenTop <= oldChildrenBottom) {
-        final oldChild = children[oldChildrenTop];
-        final key = oldChild.widget.key;
+        final oldChild = replaceWithNullIfForgotten(_children[oldChildrenTop]);
+        if (oldChild != null) {
+          final key = oldChild.widget.key;
 
-        if (key != null) {
-          keyedOldChildren[key] = oldChild;
-        } else {
-          oldChild.unmount();
+          if (key != null) {
+            keyedOldChildren[key] = oldChild;
+          } else {
+            oldChild.detach();
+          }
         }
 
         oldChildrenTop++;
@@ -737,10 +908,10 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
     }
 
     newChildrenBottom = newWidgets.length - 1;
-    oldChildrenBottom = children.length - 1;
+    oldChildrenBottom = _children.length - 1;
 
     while ((oldChildrenTop <= oldChildrenBottom) && (newChildrenTop <= newChildrenBottom)) {
-      final oldChild = children[oldChildrenTop];
+      final oldChild = _children[oldChildrenTop];
       final newWidget = newWidgets[newChildrenTop];
 
       newChildren[newChildrenTop] = refreshChild(oldChild, newWidget, newChildrenTop);
@@ -753,12 +924,22 @@ class MultiChildInstanceWidgetProxy extends InstanceWidgetProxy {
     // dispose keyed proxies that were not reused
     if (hasOldChildren && keyedOldChildren!.isNotEmpty) {
       for (final proxy in keyedOldChildren.values) {
-        proxy.unmount();
+        if (!_forgottenChildren.contains(proxy)) {
+          proxy.detach();
+        }
       }
     }
 
     // finally, install new children
-    children = newChildren.cast();
+    _children = newChildren.cast();
+
+    _forgottenChildren.clear();
+  }
+
+  @override
+  void forgetChild(WidgetProxy child) {
+    _forgottenChildren.add(child);
+    super.forgetChild(child);
   }
 
   @override
